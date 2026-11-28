@@ -139,9 +139,13 @@ def _browser_login(engine, url: str, username: str, password: str) -> httpx.Resp
     c = httpx.Client(follow_redirects=False, timeout=10)
     page = c.get(url.replace(engine.public, engine.base))
     action = unescape(re.search(r'action="([^"]+)"', page.text).group(1))
+    # Keycloak marks its cookies Secure on localhost (browsers treat it as secure), which an HTTP
+    # client won't send over plain http; pass them on explicitly like a browser would.
+    cookie = "; ".join(f"{k.name}={k.value}" for k in c.cookies.jar)
     return c.post(
         action.replace(engine.public, engine.base),
         data={"username": username, "password": password},
+        headers={"Cookie": cookie},
     )
 
 

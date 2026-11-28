@@ -1,0 +1,12 @@
+# Extends the default rules. Only known non-secrets are allowed here.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public test vectors and non-secret identifiers"
+regexes = [
+  # RFC 4226/6238 test key "12345678901234567890" (base32), used in the authenticator tests.
+  '''^(GEZDGNBVGY3TQOJQ)+$''',
+  # Database user name in the production compose file (the password comes from the env file).
+  '''^5432/keycloak$''',
+]
