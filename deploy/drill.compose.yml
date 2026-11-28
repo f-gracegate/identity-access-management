@@ -1,0 +1,57 @@
+# Restore drill: back up the running stack, restore it into a brand-new database server and
+# verify it. Used by scripts/restore-drill.sh locally and in CI.
+services:
+  backup:
+    build: ./deploy/backup
+    environment:
+      PGHOST: postgres
+      PGUSER: iam_owner
+      PGPASSWORD: iam_owner_dev
+      PGDATABASE: iam
+      BACKUP_PASSPHRASE_FILE: /drill/passphrase
+      BACKUP_DIR: /backups
+      OBJECTS_DIR: /data/objects
+    volumes:
+      - objects:/data/objects:ro
+      - drill-backups:/backups
+      - drill-secrets:/drill
+    profiles: [drill]
+    networks: [internal]
+
+  postgres-restore:
+    # A clean server with nothing in it, standing in for disaster-recovery infrastructure.
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: iam_owner
+      POSTGRES_PASSWORD: iam_owner_dev
+      POSTGRES_DB: iam
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iam_owner -d iam"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    profiles: [drill]
+    networks: [internal]
+
+  restore:
+    build: ./deploy/backup
+    environment:
+      PGHOST: postgres-restore
+      PGUSER: iam_owner
+      PGPASSWORD: iam_owner_dev
+      PGDATABASE: iam
+      BACKUP_PASSPHRASE_FILE: /drill/passphrase
+      BACKUP_DIR: /backups
+      OBJECTS_DIR: /restore/objects
+    volumes:
+      - drill-backups:/backups:ro
+      - drill-secrets:/drill:ro
+      - drill-objects:/restore/objects
+    profiles: [drill]
+    networks: [internal]
+
+volumes:
+  drill-backups:
+  drill-secrets:
+  drill-objects:

@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: iam_owner
+          POSTGRES_PASSWORD: iam_owner_dev
+          POSTGRES_DB: iam
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U iam_owner -d iam"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    env:
+      PGPASSWORD: iam_owner_dev
+      TEST_DATABASE_URL: postgresql+psycopg://iam_app:iam_app_dev@localhost:5432/iam_test
+      TEST_MIGRATION_DATABASE_URL: postgresql+psycopg://iam_owner:iam_owner_dev@localhost:5432/iam_test
+      TEST_REDIS_URL: redis://localhost:6379/1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - name: Create application role and test database
+        run: |
+          psql -h localhost -U iam_owner -d iam -c "CREATE ROLE iam_app LOGIN PASSWORD 'iam_app_dev' NOBYPASSRLS;" \
+            -c "CREATE DATABASE iam_test OWNER iam_owner;"
+          psql -h localhost -U iam_owner -d iam_test \
+            -c "REVOKE ALL ON SCHEMA public FROM PUBLIC;" \
+            -c "GRANT USAGE ON SCHEMA public TO iam_app;" \
+            -c "ALTER DEFAULT PRIVILEGES FOR ROLE iam_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO iam_app;" \
+            -c "ALTER DEFAULT PRIVILEGES FOR ROLE iam_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO iam_app;"
+      - run: pip install --require-hashes -r requirements-dev.lock
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest
+
+  identity-engine:
+    # The Keycloak adapter against a real Keycloak: admin API payloads, browser sign-in with
+    # authorization code + PKCE, ID-token validation, lockout and events.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      ENVIRONMENT: test
+      KEYCLOAK_URL: http://localhost:8080
+      KEYCLOAK_PUBLIC_URL: http://localhost:8080
+      KEYCLOAK_ADMIN_USERNAME: admin
+      KEYCLOAK_ADMIN_PASSWORD: ci-only-admin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start Keycloak
+        working-directory: .
+        run: |
+          docker run -d --name keycloak -p 8080:8080 -p 9000:9000 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=ci-only-admin \
+            quay.io/keycloak/keycloak:26.4.0 start-dev --health-enabled=true --hostname=http://localhost:8080
+          for i in $(seq 1 60); do curl -fs http://localhost:9000/health/ready && break; sleep 3; done
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install --require-hashes -r requirements-dev.lock
+      - run: pytest tests_engine -rA
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx next build
+
+  mobile:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.47.8"
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed -l 100 lib test
+      - run: flutter analyze
+      - run: flutter test
+      - name: Android release build (debug-signed in CI)
+        run: flutter build apk --release --dart-define=API_BASE_URL=https://api.example.invalid
+
+  mobile-ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.47.8"
+          cache: true
+      - run: flutter pub get
+      - name: iOS release build (unsigned)
+        run: flutter build ios --release --no-codesign --dart-define=API_BASE_URL=https://api.example.invalid
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - name: Python dependencies have no known vulnerabilities
+        run: pip install pip-audit && pip-audit --require-hashes -r backend/requirements.lock
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Web dependencies have no high or critical vulnerabilities
+        working-directory: apps/web
+        run: npm audit --omit=dev --audit-level=high
+      - name: No secrets committed
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Container and configuration scan (Dockerfiles, compose, dependencies)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
+
+
+  restore-drill:
+    # Mandatory security scenario 10: back up, restore into a clean server, verify.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/restore-drill.sh

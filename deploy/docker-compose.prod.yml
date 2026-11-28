@@ -1,0 +1,231 @@
+# Production stack for a single server (pilot scale). Run from the repository root:
+#
+#   cp deploy/.env.production.example deploy/.env.production   # then fill in every value
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.production up -d --build
+#
+# Only Caddy is reachable from the internet (ports 80/443). Everything else talks on a private
+# network. See docs/operations.md for backups, restores, upgrades and key rotation.
+name: iam
+
+x-backend: &backend
+  build:
+    context: ../backend
+  env_file: .env.production
+  environment:
+    ENVIRONMENT: production
+    DATABASE_URL: postgresql+psycopg://iam_app:${APP_DB_PASSWORD}@postgres:5432/iam
+    MIGRATION_DATABASE_URL: postgresql+psycopg://iam_owner:${POSTGRES_PASSWORD}@postgres:5432/iam
+    REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    COOKIE_SECURE: "true"
+    WEB_BASE_URL: https://${APP_DOMAIN}
+    API_PUBLIC_URL: https://${APP_DOMAIN}
+    API_INTERNAL_URL: http://backend:8000
+    IDENTITY_ENGINE: keycloak
+    KEYCLOAK_URL: http://keycloak:8080
+    KEYCLOAK_PUBLIC_URL: https://${AUTH_DOMAIN}
+    LOG_FORMAT: json
+    STORAGE_DIR: /data/objects
+  volumes:
+    - objects:/data/objects
+    - ./secrets:/run/secrets:ro
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+  networks: [private]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    keycloak:
+      condition: service_healthy
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+      AUTH_DOMAIN: ${AUTH_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    networks: [private, public]
+    depends_on: [web, backend, keycloak]
+
+  web:
+    build:
+      context: ../apps/web
+      args:
+        API_INTERNAL_URL: http://backend:8000
+    read_only: true
+    tmpfs: [/tmp, /app/.next/cache]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    restart: unless-stopped
+    networks: [private]
+
+  backend:
+    <<: *backend
+    # Only Caddy (on the private network) reaches the API, so its X-Forwarded-For is trusted.
+    command: >
+      sh -c "alembic upgrade head && python -m app.cli seed &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers $${API_WORKERS:-4}
+             --proxy-headers --forwarded-allow-ips='*' --no-server-header --no-access-log"
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+psycopg://iam_app:${APP_DB_PASSWORD}@postgres:5432/iam
+      MIGRATION_DATABASE_URL: postgresql+psycopg://iam_owner:${POSTGRES_PASSWORD}@postgres:5432/iam
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      COOKIE_SECURE: "true"
+      WEB_BASE_URL: https://${APP_DOMAIN}
+      API_PUBLIC_URL: https://${APP_DOMAIN}
+      API_INTERNAL_URL: http://backend:8000
+      IDENTITY_ENGINE: keycloak
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_PUBLIC_URL: https://${AUTH_DOMAIN}
+      LOG_FORMAT: json
+      # One JSON line per request (route template, status, duration, request id) instead of
+      # uvicorn's plain-text access log.
+      LOG_ACCESS: "true"
+      STORAGE_DIR: /data/objects
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  worker:
+    <<: *backend
+    command: python -m app.workers.jobs
+    deploy:
+      replicas: ${JOB_WORKERS:-2}
+
+
+  keycloak:
+    # Identity engine. Its own database (keycloak-db), reachable only on the private network;
+    # browsers reach it through Caddy at https://${AUTH_DOMAIN}. The admin console is not
+    # exposed publicly (Caddy blocks /admin); the backend uses a service-account client.
+    image: quay.io/keycloak/keycloak:26.4.0
+    command:
+      - start
+      - --hostname=https://${AUTH_DOMAIN}
+      - --hostname-backchannel-dynamic=true
+      - --http-enabled=true
+      - --proxy-headers=xforwarded
+      - --health-enabled=true
+      - --metrics-enabled=true
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      # Bootstrap admin for the first start only: create the backend's service-account client
+      # (docs/deployment.md), then remove this account.
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_BOOTSTRAP_ADMIN:-bootstrap-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_BOOTSTRAP_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [private]
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+
+  keycloak-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      POSTGRES_DB: keycloak
+    volumes:
+      - keycloak-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [private]
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: iam_owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: iam
+      APP_DB_USER: iam_app
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../infrastructure/database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iam_owner -d iam"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [private]
+
+  redis:
+    image: redis:7-alpine
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [private]
+
+  backup:
+    # Nightly encrypted backup (see deploy/backup/nightly.sh). Copy /backups off the server.
+    build: ./backup
+    command: ["/usr/local/bin/nightly.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: iam_owner
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: iam
+      BACKUP_PASSPHRASE_FILE: /run/secrets/backup_passphrase
+      BACKUP_DIR: /backups
+      OBJECTS_DIR: /data/objects
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - objects:/data/objects:ro
+      - ./backups:/backups
+      - ./secrets:/run/secrets:ro
+    restart: unless-stopped
+    networks: [private]
+
+networks:
+  # Nothing on this network publishes ports; Caddy is the only way in. It is not "internal"
+  # because the API and workers must reach the internet (SCIM applications, Paystack,
+  # Firebase, email) and Keycloak reaches external identity providers (Entra ID, Google). Restrict egress with the host firewall if your policy requires.
+  private:
+  public:
+
+volumes:
+  keycloak-pgdata:
+  pgdata:
+  redis-data:
+  objects:
+  caddy-data:
+  caddy-config:
